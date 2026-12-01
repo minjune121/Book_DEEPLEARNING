@@ -1,7 +1,7 @@
 // Vercel Serverless Function: 브라우저 → /api/ai → AI API
 // 환경변수
 //   GEMINI_API_KEY    (있으면 Gemini 사용, Google AI Studio 무료 키)
-//   GEMINI_MODEL      (선택, 기본 gemini-3.6-flash)
+//   GEMINI_MODEL      (선택, 먼저 시도할 모델. 혼잡하면 다른 Flash 모델로 자동 전환)
 //   ANTHROPIC_API_KEY (Gemini 키가 없을 때 Claude 사용)
 //   ANTHROPIC_MODEL   (선택, 기본 claude-sonnet-5-5)
 // API 키는 서버에만 두고 브라우저에는 절대 노출하지 않는다.
@@ -27,17 +27,31 @@ function toGemini(messages) {
   }));
 }
 
-async function callGemini(messages) {
-  const model = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
+// 무료 모델은 혼잡(503)이 잦아서, 막히면 다음 모델로 자동 전환
+const GEMINI_FALLBACK = ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+const RETRYABLE = new Set([404, 429, 500, 503]);
+
+async function geminiOnce(model, messages) {
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
     body: JSON.stringify({ contents: toGemini(messages), generationConfig: { maxOutputTokens: 4096 } }),
   });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) return { status: r.status, error: data.error && (data.error.status || 'error'), message: data.error && data.error.message };
+  if (!r.ok) return { status: r.status, error: data.error && (data.error.status || 'error'), message: data.error && data.error.message, model };
   const parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
-  return { text: parts.filter(p => p.text && !p.thought).map(p => p.text).join('') };
+  return { text: parts.filter(p => p.text && !p.thought).map(p => p.text).join(''), model };
+}
+
+async function callGemini(messages) {
+  const models = [...new Set([process.env.GEMINI_MODEL, ...GEMINI_FALLBACK].filter(Boolean))];
+  let last;
+  for (const model of models) {
+    last = await geminiOnce(model, messages);
+    if (!last.status) return last;
+    if (!RETRYABLE.has(last.status)) return last; // 키 오류 등은 바로 반환
+  }
+  return last;
 }
 
 async function callAnthropic(messages) {
@@ -77,9 +91,9 @@ module.exports = async function handler(req, res) {
 
   try {
     const out = p === 'gemini' ? await callGemini(clean) : await callAnthropic(clean);
-    if (out.status === 429) return res.status(429).json({ error: 'rate_limited', provider: p, message: out.message });
-    if (out.status) return res.status(502).json({ error: 'upstream_error', provider: p, detail: out.error, message: out.message });
-    return res.status(200).json({ text: out.text });
+    if (out.status === 429) return res.status(429).json({ error: 'rate_limited', provider: p, model: out.model, message: out.message });
+    if (out.status) return res.status(502).json({ error: 'upstream_error', provider: p, model: out.model, detail: out.error, message: out.message });
+    return res.status(200).json({ text: out.text, model: out.model });
   } catch (e) {
     return res.status(502).json({ error: 'upstream_unreachable', provider: p });
   }
