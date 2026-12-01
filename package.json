@@ -1,0 +1,14 @@
+{
+  "name": "reading-log",
+  "version": "1.0.0",
+  "private": true,
+  "description": "나의 독서기록 — 감정과 문장을 기억해주는 AI 독서기록 웹앱",
+  "scripts": {
+    "dev": "npx --yes vercel dev",
+    "lint": "node scripts/check.js",
+    "build": "node scripts/build.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
